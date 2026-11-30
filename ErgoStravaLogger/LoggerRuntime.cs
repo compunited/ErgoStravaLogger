@@ -18,7 +18,7 @@ public sealed class LoggerRuntime
         this.strava = strava;
         this.automaticCockpitClock = automaticCockpitClock ?? TimeProvider.System;
         TrainerControl = new TrainerControl(config, GetBridgeTelemetry, ReadPowerLimitsAsync, WritePowerAsync);
-        ZwiftBridge = new ZwiftBridgeManager(config, GetBridgeTelemetry, discoveryFactory, TrainerControl);
+        ZwiftBridge = new ZwiftBridgeManager(config, GetBridgeTelemetry, discoveryFactory, TrainerControl, this.automaticCockpitClock);
     }
 
     private readonly object stateLock = new();
@@ -92,6 +92,7 @@ public sealed class LoggerRuntime
         {
             while (!ct.IsCancellationRequested)
             {
+                await ZwiftBridge.EnsureRunningAsync(ct);
                 if (!config.RecordingEnabled) { await deviceWake.WaitAsync(TimeSpan.FromSeconds(1), ct); continue; }
                 var retry = false;
                 await deviceGate.WaitAsync(ct);
@@ -250,8 +251,6 @@ public sealed class LoggerRuntime
         }
         try
         {
-            // If the bike was off during process startup, FTMS discovery may not have started yet.
-            if (!ZwiftBridge.GetStatus().Active) await ZwiftBridge.SetEnabledAsync(true, ct);
             await ActivateCockpitShiftingCoreAsync(automatic: true, ct);
         }
         catch (OperationCanceledException) when (ct.IsCancellationRequested) { throw; }

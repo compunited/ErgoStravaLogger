@@ -18,6 +18,10 @@ public static class ZwiftBridgeTests
         await TestVirtualGearSaveFailureRollsBackAsync();
         await TestCockpitGearDeltasAsync();
         await TestCockpitGearPersistenceRetryAsync();
+        await TestAutomaticRecoveryBacksOffAsync();
+        await TestAutomaticRecoveryRespectsDisableAsync();
+        await TestAutomaticRecoveryNeedsNoSettingsWriteAsync();
+        await TestRecoveryCallerCancellationCleansUpAsync();
     }
 
     private static async Task TestTogglePersistenceAndRestartAsync()
@@ -497,6 +501,170 @@ public static class ZwiftBridgeTests
         await manager.StopAsync();
     }
 
+    private static async Task TestAutomaticRecoveryBacksOffAsync()
+    {
+        using var fixture = new FixtureDirectory();
+        using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(8));
+        var config = Config(fixture.Path);
+        config.Zwift.Enabled = true;
+        config.Zwift.VirtualGear = 18;
+        var clock = new RecoveryClock();
+        var discoveries = new List<FakeDiscovery>();
+        var failNextStarts = 0;
+        await using var manager = new ZwiftBridgeManager(config, () => new(null, null, false), (_, _, port) =>
+        {
+            var fail = failNextStarts > 0;
+            if (fail) failNextStarts--;
+            var discovery = new FakeDiscovery(port, fail);
+            discoveries.Add(discovery);
+            return discovery;
+        }, recoveryClock: clock);
+        await manager.InitializeAsync(deadline.Token);
+        await manager.SetVirtualGearAsync(18, deadline.Token);
+        var settings = await File.ReadAllTextAsync(SettingsPath(fixture.Path), deadline.Token);
+        var identity = config.Zwift.Identity;
+        await manager.EnsureRunningAsync(deadline.Token);
+        Equal(1, discoveries.Count, "healthy bridge checks must not restart the trainer");
+
+        discoveries[0].Fail();
+        failNextStarts = 2;
+        await manager.EnsureRunningAsync(deadline.Token);
+        Equal(2, discoveries.Count, "an inactive discovery is retried immediately after a healthy run");
+        Check(manager.GetStatus().Enabled && !manager.GetStatus().Active && manager.GetStatus().LastError is not null,
+            "failed automatic recovery retains the requested state and exposes its error");
+        Equal(1, discoveries[0].DisposeCount, "recovery disposes the failed discovery instance");
+        Equal(1, discoveries[1].DisposeCount, "a failed recovery attempt is cleaned up");
+        await AssertPortClosedAsync(discoveries[1].Port, deadline.Token);
+
+        await manager.EnsureRunningAsync(deadline.Token);
+        clock.Advance(TimeSpan.FromSeconds(29));
+        await manager.EnsureRunningAsync(deadline.Token);
+        Equal(2, discoveries.Count, "repeated health checks must wait at least thirty seconds after failure");
+        clock.Advance(TimeSpan.FromSeconds(1));
+        await manager.EnsureRunningAsync(deadline.Token);
+        Equal(3, discoveries.Count, "the next recovery attempt is permitted at thirty seconds");
+        Check(!manager.GetStatus().Active && manager.GetStatus().LastError is not null,
+            "a second failure remains visible without disabling the bridge");
+        clock.Advance(TimeSpan.FromSeconds(30));
+        await manager.EnsureRunningAsync(deadline.Token);
+        Equal(4, discoveries.Count, "a later health check recovers after transient network failures");
+        Check(manager.GetStatus().Active && manager.GetStatus().LastError is null,
+            "successful automatic recovery clears the network error");
+        Equal(identity, config.Zwift.Identity, "network recovery preserves the paired trainer identity");
+        Equal(18, config.Zwift.VirtualGear, "network recovery preserves the saved virtual gear");
+        Equal(settings, await File.ReadAllTextAsync(SettingsPath(fixture.Path), deadline.Token),
+            "retries must not alter persisted bridge settings");
+
+        discoveries[^1].Fail();
+        await manager.EnsureRunningAsync(deadline.Token);
+        Equal(5, discoveries.Count, "a new outage after successful recovery is retried without stale backoff");
+        Check(manager.GetStatus().Active, "the newly recovered trainer is active");
+        using var cancelled = new CancellationTokenSource();
+        cancelled.Cancel();
+        await ThrowsAsync<OperationCanceledException>(() => manager.EnsureRunningAsync(cancelled.Token));
+    }
+
+    private static async Task TestAutomaticRecoveryRespectsDisableAsync()
+    {
+        using var fixture = new FixtureDirectory();
+        using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(8));
+        var config = Config(fixture.Path);
+        config.Zwift.Enabled = true;
+        var clock = new RecoveryClock();
+        var discoveries = new List<FakeDiscovery>();
+        await using var manager = new ZwiftBridgeManager(config, () => new(null, null, false), (_, _, port) =>
+        {
+            var discovery = new FakeDiscovery(port, failStart: true);
+            discoveries.Add(discovery);
+            return discovery;
+        }, recoveryClock: clock);
+        await manager.InitializeAsync(deadline.Token);
+        Check(!manager.GetStatus().Active && manager.GetStatus().Enabled,
+            "the fixture retains enabled state after initial discovery failure");
+        await manager.SetEnabledAsync(false, deadline.Token);
+        var settings = await File.ReadAllTextAsync(SettingsPath(fixture.Path), deadline.Token);
+        await manager.EnsureRunningAsync(deadline.Token);
+        clock.Advance(TimeSpan.FromMinutes(2));
+        await manager.EnsureRunningAsync(deadline.Token);
+        Equal(1, discoveries.Count, "manual disable prevents automatic retries even after an earlier startup failure");
+        Check(!manager.GetStatus().Enabled && !manager.GetStatus().Active,
+            "automatic health checks must never enable a manually disabled bridge");
+        Equal(settings, await File.ReadAllTextAsync(SettingsPath(fixture.Path), deadline.Token),
+            "health checks preserve the saved disabled state");
+    }
+
+    private static async Task TestAutomaticRecoveryNeedsNoSettingsWriteAsync()
+    {
+        using var fixture = new FixtureDirectory();
+        using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(8));
+        var blockedOutput = System.IO.Path.Combine(fixture.Path, "existing-file");
+        await File.WriteAllTextAsync(blockedOutput, "persistent-sentinel", deadline.Token);
+        var config = Config(blockedOutput);
+        config.Zwift.Enabled = true;
+        var discoveries = new List<FakeDiscovery>();
+        await using var manager = new ZwiftBridgeManager(config, () => new(null, null, false), (_, _, port) =>
+        {
+            var discovery = new FakeDiscovery(port, failStart: discoveries.Count == 0);
+            discoveries.Add(discovery);
+            return discovery;
+        }, recoveryClock: new RecoveryClock());
+        await manager.InitializeAsync(deadline.Token);
+        Check(!manager.GetStatus().Active, "the first discovery startup fails in this fixture");
+        await manager.EnsureRunningAsync(deadline.Token);
+        Equal(2, discoveries.Count, "initial startup failure may be retried immediately");
+        Check(manager.GetStatus().Active && !manager.GetStatus().Controllable && !manager.GetStatus().DataAvailable,
+            "measurement-only discovery recovers without an ergometer connection or enabled resistance control");
+        discoveries[^1].Fail();
+        await manager.EnsureRunningAsync(deadline.Token);
+        Equal(3, discoveries.Count, "measurement-only discovery also recovers from a later network outage");
+        Check(manager.GetStatus().Active && manager.GetStatus().LastError is null,
+            "recovery must succeed even when a settings write would fail");
+        Equal("persistent-sentinel", await File.ReadAllTextAsync(blockedOutput, deadline.Token),
+            "automatic recovery leaves persistent storage untouched");
+    }
+
+    private static async Task TestRecoveryCallerCancellationCleansUpAsync()
+    {
+        using var fixture = new FixtureDirectory();
+        using var lifetime = new CancellationTokenSource(TimeSpan.FromSeconds(6));
+        using var caller = new CancellationTokenSource();
+        var config = Config(fixture.Path);
+        config.Zwift.Enabled = true;
+        FakeDiscovery? initial = null;
+        var replacement = new TaskCompletionSource<BlockingStartDiscovery>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var starts = 0;
+        await using var manager = new ZwiftBridgeManager(config, () => new(null, null, false), (_, _, port) =>
+        {
+            starts++;
+            if (starts == 1) return initial = new FakeDiscovery(port);
+            if (starts == 2)
+            {
+                var discovery = new BlockingStartDiscovery(port);
+                replacement.TrySetResult(discovery);
+                return discovery;
+            }
+            return new FakeDiscovery(port);
+        });
+        await manager.InitializeAsync(lifetime.Token);
+        initial!.Fail();
+        var recovery = manager.EnsureRunningAsync(caller.Token);
+        var blocked = await replacement.Task.WaitAsync(TimeSpan.FromSeconds(2), lifetime.Token);
+        await blocked.Started.Task.WaitAsync(TimeSpan.FromSeconds(2), lifetime.Token);
+        caller.Cancel();
+        await ThrowsAsync<OperationCanceledException>(() => recovery.WaitAsync(TimeSpan.FromSeconds(2), lifetime.Token));
+        Check(blocked.StartCancelled && !lifetime.IsCancellationRequested,
+            "cancelling only the caller interrupts in-flight discovery without cancelling the manager lifetime");
+        Equal(1, blocked.DisposeCount, "a cancelled recovery disposes the partially started discovery");
+        Check(manager.GetStatus().Enabled && !manager.GetStatus().Active,
+            "caller cancellation preserves the requested enabled state while clearing the partial trainer");
+        await AssertPortClosedAsync(blocked.Port, lifetime.Token);
+        AssertPortReleased(blocked.Port);
+        Check(!File.Exists(SettingsPath(fixture.Path)), "cancelled recovery does not persist a changed switch state");
+        await manager.EnsureRunningAsync(lifetime.Token);
+        Check(manager.GetStatus().Active && starts == 3 && !lifetime.IsCancellationRequested,
+            "caller cancellation releases the lifecycle gate and leaves the manager able to recover again");
+    }
+
     private static LoggerConfig Config(string output) => new()
     {
         OutputDirectory = output,
@@ -578,6 +746,11 @@ public static class ZwiftBridgeTests
         public int StartCount { get; private set; }
         public int StopCount { get; private set; }
         public int DisposeCount { get; private set; }
+        public void Fail()
+        {
+            LastError = "Cannot assign requested address";
+            IsRunning = false;
+        }
         public Task StartAsync(CancellationToken ct = default)
         {
             ct.ThrowIfCancellationRequested();
@@ -597,6 +770,36 @@ public static class ZwiftBridgeTests
             DisposeCount++;
             await StopAsync();
         }
+    }
+
+    private sealed class BlockingStartDiscovery(int port) : IBridgeDiscovery
+    {
+        public int Port { get; } = port;
+        public bool IsRunning => false;
+        public string? LastError => null;
+        public TaskCompletionSource Started { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        public bool StartCancelled { get; private set; }
+        public int DisposeCount { get; private set; }
+        public async Task StartAsync(CancellationToken ct = default)
+        {
+            Started.TrySetResult();
+            try { await Task.Delay(Timeout.InfiniteTimeSpan, ct); }
+            catch (OperationCanceledException) when (ct.IsCancellationRequested)
+            {
+                StartCancelled = true;
+                throw;
+            }
+        }
+        public Task StopAsync(CancellationToken ct = default) => Task.CompletedTask;
+        public ValueTask DisposeAsync() { DisposeCount++; return ValueTask.CompletedTask; }
+    }
+
+    private sealed class RecoveryClock : TimeProvider
+    {
+        private readonly DateTimeOffset initial = DateTimeOffset.UtcNow;
+        private TimeSpan elapsed;
+        public override DateTimeOffset GetUtcNow() => initial + elapsed;
+        public void Advance(TimeSpan duration) => elapsed += duration;
     }
 
     private sealed class FixtureDirectory : IDisposable

@@ -19,6 +19,8 @@ Zwift hat Direct Connect unter Android im [Direct-Connect-Update vom April 2022]
 
 Es werden Watt, Kadenz und vorhandener Puls übertragen. Bei fehlenden oder veralteten Gerätedaten meldet die Diagnose, dass keine aktuellen Daten verfügbar sind, und die Bridge verwendet keine alten Leistungswerte weiter.
 
+Eine eingeschaltete, aber ausgefallene Bridge wird automatisch wiederhergestellt: TCP-Dienst und LAN-Erkennung starten neu und lesen dabei die aktuellen Netzwerkschnittstellen ein. Schlägt das fehl, folgt der nächste Versuch frühestens nach 30 Sekunden. Die Wiederherstellung hängt weder von der Cockpit-Gangschaltung noch von Kadenz oder Widerstandssteuerung ab. Ein manuell ausgeschalteter Bridge-Schalter bleibt ausgeschaltet; gespeicherte Einstellungen, Gerätekennung und virtueller Gang werden durch Wiederherstellungsversuche nicht überschrieben.
+
 ## Widerstand durch Zwift steuern
 
 Die zusätzliche Steuerung ist standardmäßig ausgeschaltet. Schalte im Dashboard **Zwift steuert Widerstand** ein und kopple die Bridge in Zwift zusätzlich unter **Widerstand**. Nach dem Umschalten kann eine erneute Suche oder Kopplung nötig sein, damit Zwift die geänderten Trainerfunktionen einliest. Fahrergewicht und Leistungsgrenze werden mit dem Schalter in `data/zwift-settings.json` auf dem Host gespeichert. Bei ausgeschalteter Steuerung wählst du die Belastung am Daum-Cockpit.

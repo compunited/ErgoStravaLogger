@@ -7,6 +7,7 @@ public sealed class ZwiftBridgeManager : IAsyncDisposable
     private readonly Func<BridgeTelemetry> telemetry;
     private readonly Func<ZwiftBridgeOptions, IReadOnlyList<Guid>, int, IBridgeDiscovery> discoveryFactory;
     private readonly TrainerControl? trainerControl;
+    private readonly TimeProvider recoveryClock;
     private readonly SemaphoreSlim gate = new(1, 1);
     private readonly object stateLock = new();
     private DirConServer? server;
@@ -16,14 +17,16 @@ public sealed class ZwiftBridgeManager : IAsyncDisposable
     private int? cockpitGear;
     private string? cockpitShiftError;
     private CancellationToken lifetime;
+    private DateTimeOffset nextRecoveryAttempt;
 
     public ZwiftBridgeManager(LoggerConfig config, Func<BridgeTelemetry> telemetry,
         Func<ZwiftBridgeOptions, IReadOnlyList<Guid>, int, IBridgeDiscovery>? discoveryFactory = null,
-        TrainerControl? trainerControl = null)
+        TrainerControl? trainerControl = null, TimeProvider? recoveryClock = null)
     {
         this.config = config;
         this.telemetry = telemetry;
         this.trainerControl = trainerControl;
+        this.recoveryClock = recoveryClock ?? TimeProvider.System;
         this.discoveryFactory = discoveryFactory ?? ((options, services, port) => new DirConDiscovery(options, services, port));
         ZwiftBridgeSettingsStore.EnsureIdentity(config.Zwift);
     }
@@ -91,6 +94,40 @@ public sealed class ZwiftBridgeManager : IAsyncDisposable
                 if (enabled) await StopComponentsAsync();
                 lock (stateLock) error = ex.Message;
                 throw;
+            }
+        }
+        finally { gate.Release(); }
+    }
+
+    /// <summary>Recovers an interrupted bridge without changing the user's requested state or saved settings.</summary>
+    public async Task EnsureRunningAsync(CancellationToken ct = default)
+    {
+        await gate.WaitAsync(ct);
+        try
+        {
+            // Recheck under the lifecycle gate so a queued retry cannot undo a manual disable.
+            if (!config.Zwift.Enabled || GetStatus().Active)
+            {
+                nextRecoveryAttempt = default;
+                return;
+            }
+            if (recoveryClock.GetUtcNow() < nextRecoveryAttempt) return;
+            try
+            {
+                await StopComponentsAsync();
+                using var startCancellation = CancellationTokenSource.CreateLinkedTokenSource(ct, lifetime);
+                await StartComponentsAsync(startCancellation.Token);
+                nextRecoveryAttempt = default;
+                lock (stateLock) error = null;
+                Console.WriteLine("Zwift-Bridge automatisch wiederhergestellt.");
+            }
+            catch (Exception ex)
+            {
+                await StopComponentsAsync();
+                if (ex is OperationCanceledException && (ct.IsCancellationRequested || lifetime.IsCancellationRequested)) throw;
+                nextRecoveryAttempt = recoveryClock.GetUtcNow().AddSeconds(30);
+                lock (stateLock) error = ex.Message;
+                Console.Error.WriteLine($"Zwift-Bridge: {ex.Message}; neuer Startversuch frühestens in 30 Sekunden.");
             }
         }
         finally { gate.Release(); }

@@ -20,6 +20,7 @@ public static class AutomaticCockpitTests
         await NativeResetReactivatesAsync();
         await TcpReconnectReactivatesAsync();
         await InitialLimitsFailureRecoversBridgeAsync();
+        await DiscoveryFailureRecoversWithExistingGearAsync();
         await FailureKeepsTelemetryAndBacksOffAsync();
         Console.WriteLine("Automatic cockpit shifting / idle guards / retry: passed");
     }
@@ -165,6 +166,36 @@ public static class AutomaticCockpitTests
             "bridge recovery activates the saved native gear once and confirms minimum load without a manual request");
     }
 
+    private static async Task DiscoveryFailureRecoversWithExistingGearAsync()
+    {
+        var discoveries = new ConcurrentQueue<FakeDiscovery>();
+        await using var fixture = new Fixture(nativeGear: 23, virtualGear: 18, discoveryFactory: (_, _, _) =>
+        {
+            var discovery = new FakeDiscovery();
+            discoveries.Enqueue(discovery);
+            return discovery;
+        });
+        await fixture.ActiveGearAsync(23);
+        await fixture.WaitAsync(() => fixture.Runtime.ZwiftBridge.GetStatus().Active);
+        await fixture.Runtime.ZwiftBridge.SetVirtualGearAsync(18, fixture.Token);
+        var settingsPath = Path.Combine(fixture.Config.OutputDirectory, "zwift-settings.json");
+        var settings = await File.ReadAllTextAsync(settingsPath, fixture.Token);
+        Check(discoveries.TryPeek(out var failed), "the running bridge owns its initial discovery instance");
+        var samples = fixture.State.SampleCount;
+        failed!.Fail();
+        await fixture.WaitAsync(() => discoveries.Count >= 2 && fixture.Runtime.ZwiftBridge.GetStatus().Active);
+        await fixture.MoreSamplesAsync(samples);
+        var status = fixture.Runtime.ZwiftBridge.GetStatus();
+        Check(status.Active && status.DataAvailable && status.Controllable && status.LastError is null,
+            "the runtime automatically restores failed discovery even when native shifting is already active");
+        Check(status.CockpitGear == 23 && status.VirtualGear == 18 && fixture.Config.Zwift.VirtualGear == 18,
+            "network recovery preserves both the native baseline and selected virtual gear");
+        Check(fixture.State.Writes.IsEmpty,
+            "restoring discovery must not reactivate native shifting or write a new hardware load");
+        Check(settings == await File.ReadAllTextAsync(settingsPath, fixture.Token),
+            "runtime recovery does not change saved virtual gearing or bridge settings");
+    }
+
     private sealed class Fixture : IAsyncDisposable
     {
         private readonly string directory = Path.Combine(Path.GetTempPath(), "ergo-auto-cockpit-" + Guid.NewGuid().ToString("N"));
@@ -180,7 +211,8 @@ public static class AutomaticCockpitTests
 
         public Fixture(int cadence = 0, int nativeGear = 0, int virtualGear = 12,
             bool bridgeEnabled = true, bool controlEnabled = true, bool rejectGear = false, TimeProvider? clock = null,
-            int initialInvalidLimits = 0)
+            int initialInvalidLimits = 0,
+            Func<ZwiftBridgeOptions, IReadOnlyList<Guid>, int, IBridgeDiscovery>? discoveryFactory = null)
         {
             Directory.CreateDirectory(directory);
             listener.Start();
@@ -199,7 +231,7 @@ public static class AutomaticCockpitTests
                 }
             };
             strava = new StravaClient(Config.Strava);
-            Runtime = new LoggerRuntime(Config, strava, (_, _, _) => new FakeDiscovery(), clock);
+            Runtime = new LoggerRuntime(Config, strava, discoveryFactory ?? ((_, _, _) => new FakeDiscovery()), clock);
             running = Runtime.RunAsync(Token);
         }
 
@@ -314,11 +346,14 @@ public static class AutomaticCockpitTests
 
     private sealed class FakeDiscovery : IBridgeDiscovery
     {
-        public bool IsRunning { get; private set; }
-        public string? LastError => null;
-        public Task StartAsync(CancellationToken ct = default) { ct.ThrowIfCancellationRequested(); IsRunning = true; return Task.CompletedTask; }
-        public Task StopAsync(CancellationToken ct = default) { IsRunning = false; return Task.CompletedTask; }
-        public ValueTask DisposeAsync() { IsRunning = false; return ValueTask.CompletedTask; }
+        private volatile bool running;
+        private volatile string? error;
+        public bool IsRunning => running;
+        public string? LastError => error;
+        public void Fail() { error = "Cannot assign requested address"; running = false; }
+        public Task StartAsync(CancellationToken ct = default) { ct.ThrowIfCancellationRequested(); error = null; running = true; return Task.CompletedTask; }
+        public Task StopAsync(CancellationToken ct = default) { running = false; return Task.CompletedTask; }
+        public ValueTask DisposeAsync() { running = false; return ValueTask.CompletedTask; }
     }
 
     private sealed class AdjustableClock : TimeProvider
