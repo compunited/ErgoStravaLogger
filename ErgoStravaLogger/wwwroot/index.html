@@ -133,7 +133,7 @@
       for(const file of data){
         const row=document.createElement('tr'),fileCell=document.createElement('td'),statusCell=document.createElement('td'),downloadCell=document.createElement('td');
         const name=document.createElement('span');name.className='file-name';name.textContent=file.name||'Training';
-        const detail=document.createElement('div');detail.className='file-detail';const date=parsedDate(file.createdAt);detail.textContent=(date?dateFormat.format(date):'')+(validNumber(file.bytes)?(date?' · ':'')+numeric(file.bytes/1024)+' KB':'');
+        const detail=document.createElement('div');detail.className='file-detail';const started=parsedDate(file.startedAt),date=started||parsedDate(file.exportedAt??file.createdAt);detail.textContent=(date?(started?'Training ':'Exportiert ')+dateFormat.format(date):'')+(validNumber(file.bytes)?(date?' · ':'')+numeric(file.bytes/1024)+' KB':'');
         fileCell.append(name,detail);
         if(file.error){const error=document.createElement('div');error.className='file-error';error.textContent=file.error;fileCell.append(error);}
         const uploaded=file.uploaded || !!file.activityId;

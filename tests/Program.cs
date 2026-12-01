@@ -6,6 +6,8 @@ await StravaAndTcxTests.RunAsync();
 Console.WriteLine("TCX / Strava OAuth / uploads: passed");
 await RecorderTests.RunAsync();
 Console.WriteLine("Recording / recovery: passed");
+await RecordingFilesTests.RunAsync();
+Console.WriteLine("Recording list / activity dates: passed");
 await DeviceSettingsTests.RunAsync();
 Console.WriteLine("Device settings / live IP change: passed");
 await DirConTests.RunAsync();
