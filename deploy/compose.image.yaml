@@ -9,6 +9,7 @@ services:
     environment:
       ERGO_IP: "${ERGO_IP:-192.168.0.50}"
       OUTPUT_DIRECTORY: /data
+      RECORDING_TIME_ZONE: "${RECORDING_TIME_ZONE:-Europe/Berlin}"
       LISTEN_URL: "http://0.0.0.0:${WEB_PORT:-8080}"
       STRAVA_ENABLED: "${STRAVA_ENABLED:-true}"
       PUBLIC_BASE_URL: "${PUBLIC_BASE_URL:-}"

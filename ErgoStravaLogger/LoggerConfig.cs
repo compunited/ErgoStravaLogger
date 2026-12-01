@@ -11,6 +11,7 @@ public sealed class LoggerConfig
     public int ReconnectDelaySeconds { get; set; } = 5;
     public int PauseSeconds { get; set; } = 15;
     public int IdleSeconds { get; set; } = 0;
+    public string RecordingTimeZone { get; set; } = "Europe/Berlin";
     public int MinimumTrainingSeconds { get; set; } = 30;
     public string OutputDirectory { get; set; } = "data";
     public bool TraceProtocol { get; set; }
@@ -36,6 +37,7 @@ public sealed class LoggerConfig
         config.ListenUrl = Env("LISTEN_URL", config.ListenUrl);
         config.PublicBaseUrl = Env("PUBLIC_BASE_URL", config.PublicBaseUrl).TrimEnd('/');
         config.OutputDirectory = Env("OUTPUT_DIRECTORY", config.OutputDirectory);
+        config.RecordingTimeZone = Env("RECORDING_TIME_ZONE", config.RecordingTimeZone);
         config.Strava.ClientId = Env("STRAVA_CLIENT_ID", config.Strava.ClientId);
         config.Strava.ClientSecret = Env("STRAVA_CLIENT_SECRET", config.Strava.ClientSecret);
         config.Strava.RefreshToken = Env("STRAVA_REFRESH_TOKEN", config.Strava.RefreshToken);
@@ -50,6 +52,11 @@ public sealed class LoggerConfig
         if (config.ReconnectDelaySeconds < 1 || config.PauseSeconds < 1 || config.IdleSeconds < 0 ||
             (config.IdleSeconds > 0 && config.IdleSeconds < config.PauseSeconds) || config.MinimumTrainingSeconds < 0)
             throw new InvalidDataException("Ungültige Zeitangaben in der Konfiguration.");
+        try { _ = new TrainingSessionPolicy(config.RecordingTimeZone, config.PauseSeconds); }
+        catch (Exception ex) when (ex is TimeZoneNotFoundException or InvalidTimeZoneException or ArgumentException)
+        {
+            throw new InvalidDataException("RecordingTimeZone muss eine gültige Zeitzone sein, beispielsweise Europe/Berlin.", ex);
+        }
         if (string.IsNullOrWhiteSpace(config.OutputDirectory) || config.Strava is null)
             throw new InvalidDataException("OutputDirectory und Strava müssen gesetzt sein.");
         if (config.SpeedUnit is not ("m/s" or "km/h"))

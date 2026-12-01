@@ -6,6 +6,7 @@
   "ReconnectDelaySeconds": 5,
   "PauseSeconds": 15,
   "IdleSeconds": 0,
+  "RecordingTimeZone": "Europe/Berlin",
   "MinimumTrainingSeconds": 30,
   "OutputDirectory": "../data",
   "TraceProtocol": false,

@@ -16,6 +16,10 @@ public static class StravaAndTcxTests
         {
             await TcxContainsCyclingMeasurementsAsync(directory);
             await TcxExcludesPauseGapsAsync(directory);
+            await TcxRejectsMixedTrainingDaysBeforeWritingAsync(directory);
+            await TcxUsesConfiguredLocalDayBoundaryAsync(directory);
+            await TcxPreservesContinuousMidnightRideAsync(directory);
+            await TcxKeepsSameDayPausesAndActualMissingIntervalsAsync(directory);
             await TokenRotationSurvivesRestartAsync(directory);
             await AcceptedUploadIsPolledAndRememberedAsync(directory);
             await PendingUploadResumesAfterCancellationAsync(directory);
@@ -105,6 +109,119 @@ public static class StravaAndTcxTests
         Assert(!legacySample.StartsNewTrack, "Old journals without the new track marker must remain readable.");
         Assert(TcxWriter.RecordedSeconds([]) == 0 && TcxWriter.RecordedSeconds([legacySample]) == 0,
             "Empty and single-sample recordings must have no recorded interval.");
+    }
+
+    private static async Task TcxRejectsMixedTrainingDaysBeforeWritingAsync(string directory)
+    {
+        var november22 = new DateTimeOffset(2026, 11, 22, 14, 7, 46, TimeSpan.Zero).AddMilliseconds(529);
+        var november29 = new DateTimeOffset(2026, 11, 29, 16, 9, 20, TimeSpan.Zero).AddMilliseconds(521);
+        var november30 = new DateTimeOffset(2026, 11, 30, 18, 0, 0, TimeSpan.Zero);
+        TrainingSample[] samples =
+        [
+            new(november22, 150, 80, 140, 5, 0),
+            new(november22.AddSeconds(1), 150, 80, 140, 5, 5),
+            new(november29, 20, 30, null, 2, 5, StartsNewTrack: true),
+            new(november29.AddSeconds(1), 20, 30, null, 2, 10),
+            new(november30, 200, 90, 150, 5, 10, StartsNewTrack: true),
+            new(november30.AddSeconds(1), 200, 90, 150, 5, 15)
+        ];
+        Assert(TcxWriter.RecordedSeconds(samples) == 3,
+            "Removing inter-day pause intervals alone still combines three distinct training sessions.");
+        var path = Path.Combine(directory, "mixed-days.tcx");
+        var original = Encoding.UTF8.GetBytes("original export must remain byte-for-byte unchanged");
+        await File.WriteAllBytesAsync(path, original);
+        await AssertThrowsAsync<ArgumentException>(() => TcxWriter.WriteAsync(path, samples));
+        var afterRejectedExport = await File.ReadAllBytesAsync(path);
+        Assert(original.SequenceEqual(afterRejectedExport),
+            "Rejecting a mixed session must not overwrite an existing export.");
+        Assert(!Directory.GetFiles(directory, "mixed-days.tcx.*.tmp").Any(),
+            "Mixed-session validation must precede temporary output creation.");
+        var missingDirectory = Path.Combine(directory, "mixed-session-output-must-not-be-created");
+        await AssertThrowsAsync<ArgumentException>(() => TcxWriter.WriteAsync(Path.Combine(missingDirectory, "mixed.tcx"), samples));
+        Assert(!Directory.Exists(missingDirectory),
+            "Rejecting mixed training sessions must not create output directories.");
+    }
+
+    private static async Task TcxUsesConfiguredLocalDayBoundaryAsync(string directory)
+    {
+        var first = new DateTimeOffset(2026, 11, 29, 22, 59, 50, TimeSpan.Zero);
+        TrainingSample[] samples =
+        [
+            new(first, 150, 80, null, 5, 0),
+            new(first.AddSeconds(5), 150, 80, 130, 5, 25),
+            new(first.AddSeconds(25), 150, 80, null, 5, 25, StartsNewTrack: true),
+            new(first.AddSeconds(26), 150, 80, 130, 5, 30)
+        ];
+        await AssertThrowsAsync<ArgumentException>(() => TcxWriter.WriteAsync(Path.Combine(directory, "berlin-midnight-pause.tcx"), samples));
+        Assert(samples[0].Timestamp.UtcDateTime.Date == samples[^1].Timestamp.UtcDateTime.Date,
+            "The Berlin calendar-day boundary occurs while the UTC date is unchanged.");
+        var utcPath = Path.Combine(directory, "utc-same-day-pause.tcx");
+        await TcxWriter.WriteAsync(utcPath, samples, sessionPolicy: new TrainingSessionPolicy("UTC"));
+        XNamespace tcx = "http://www.garmin.com/xmlschemas/TrainingCenterDatabase/v2";
+        var xml = XDocument.Load(utcPath);
+        Assert(xml.Descendants(tcx + "Activity").Count() == 1 && xml.Descendants(tcx + "Track").Count() == 2,
+            "The explicitly selected session timezone must govern the export boundary.");
+        Assert(xml.Descendants(tcx + "TotalTimeSeconds").Single().Value == "6",
+            "A permitted same-day pause retains its existing track-based duration calculation.");
+    }
+
+    private static async Task TcxPreservesContinuousMidnightRideAsync(string directory)
+    {
+        var first = new DateTimeOffset(2026, 11, 29, 22, 59, 58, TimeSpan.Zero);
+        TrainingSample[] samples = Enumerable.Range(0, 4)
+            .Select(index => new TrainingSample(first.AddSeconds(index), 200, 95, 140, 5, index * 5)).ToArray();
+        var path = Path.Combine(directory, "continuous-berlin-midnight.tcx");
+        await TcxWriter.WriteAsync(path, samples);
+        XNamespace tcx = "http://www.garmin.com/xmlschemas/TrainingCenterDatabase/v2";
+        var xml = XDocument.Load(path);
+        Assert(xml.Descendants(tcx + "Activity").Count() == 1 && xml.Descendants(tcx + "Lap").Count() == 1 &&
+            xml.Descendants(tcx + "Track").Count() == 1,
+            "A continuous ride across Berlin midnight must stay one activity, lap and track.");
+        Assert(xml.Descendants(tcx + "TotalTimeSeconds").Single().Value == "3",
+            "Crossing local midnight without a pause must retain all recorded time.");
+        var points = xml.Descendants(tcx + "Trackpoint").ToArray();
+        Assert(points.Length == 4 && points[0].Element(tcx + "Time")!.Value == "2026-11-29T22:59:58.000Z" &&
+            points[^1].Element(tcx + "Time")!.Value == "2026-11-29T23:00:01.000Z",
+            "Local-day decisions must not change actual UTC timestamps or manufacture measurements.");
+    }
+
+    private static async Task TcxKeepsSameDayPausesAndActualMissingIntervalsAsync(string directory)
+    {
+        var first = new DateTimeOffset(2026, 11, 30, 8, 0, 0, TimeSpan.Zero);
+        TrainingSample[] paused =
+        [
+            new(first, 100, 80, 120, 5, 0),
+            new(first.AddSeconds(5), 100, 80, 120, 5, 25),
+            new(first.AddHours(6), 100, 80, null, 5, 25, StartsNewTrack: true),
+            new(first.AddHours(6).AddSeconds(10), 100, 80, 120, 5, 75)
+        ];
+        var pausedPath = Path.Combine(directory, "same-day-six-hour-pause.tcx");
+        await TcxWriter.WriteAsync(pausedPath, paused);
+        XNamespace tcx = "http://www.garmin.com/xmlschemas/TrainingCenterDatabase/v2";
+        var pausedXml = XDocument.Load(pausedPath);
+        Assert(pausedXml.Descendants(tcx + "Activity").Count() == 1 && pausedXml.Descendants(tcx + "Track").Count() == 2 &&
+            pausedXml.Descendants(tcx + "TotalTimeSeconds").Single().Value == "15",
+            "A long same-day pause remains one activity and excludes only its explicitly marked gap.");
+
+        TrainingSample[] missingInterval =
+        [
+            new(first, 100, 80, null, 5, 0),
+            new(first.AddSeconds(1), 100, 80, 130, 5, 5),
+            new(first.AddSeconds(16), 100, 80, null, 5, 80),
+            new(first.AddSeconds(17), 100, 80, 140, 5, 85)
+        ];
+        var missingPath = Path.Combine(directory, "unmarked-fifteen-second-gap.tcx");
+        await TcxWriter.WriteAsync(missingPath, missingInterval);
+        var missingXml = XDocument.Load(missingPath);
+        var points = missingXml.Descendants(tcx + "Trackpoint").ToArray();
+        Assert(missingXml.Descendants(tcx + "TotalTimeSeconds").Single().Value == "17" &&
+            TcxWriter.RecordedSeconds(missingInterval) == 17,
+            "The exporter must not silently impose a ten-second duration cap on an unmarked measurement gap.");
+        Assert(points.Length == missingInterval.Length && points.Count(point => point.Element(tcx + "HeartRateBpm") is null) == 2,
+            "Missing intervals and heart-rate measurements must not be filled with estimated points or values.");
+        Assert(points.Select(point => point.Element(tcx + "Time")!.Value).SequenceEqual(missingInterval.Select(sample =>
+            sample.Timestamp.UtcDateTime.ToString("yyyy-MM-dd'T'HH:mm:ss.fff'Z'", CultureInfo.InvariantCulture))),
+            "Every exported time must correspond to an actual source measurement.");
     }
 
     private static async Task TokenRotationSurvivesRestartAsync(string directory)

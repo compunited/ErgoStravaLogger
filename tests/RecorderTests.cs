@@ -17,6 +17,14 @@ public static class RecorderTests
         await TestPausesAndIdleTrimmingAsync();
         await TestDefaultPauseAndDistanceBoundaryAsync();
         await TestCadenceGapWithoutIdleTickAsync();
+        await TestIndependentDaysWithContinuingDistanceAsync();
+        await TestBerlinDayBoundaryAsync();
+        await TestContinuousMidnightRideAsync();
+        await TestUtcMidnightWithinSameBerlinDayAsync();
+        await TestRestartPreservesCompletedSessionAsync();
+        await TestMixedJournalRecoveryPreservesOriginalsAsync();
+        await TestRecoveryPreservesShortJournalAsync();
+        await TestShortJournalArchiveCollisionPreservesBothAsync();
         await TestMinimumDurationAsync();
         await TestTruncatedJournalRecoveryAsync();
         await TestCorruptMiddleJournalAsync();
@@ -123,7 +131,7 @@ public static class RecorderTests
         await recorder.FinishIfIdleAsync(Start.AddSeconds(116));
         Check(recorder.IsPaused, "the resumed session can pause again after 15 seconds");
         await recorder.FinishIfIdleAsync(Start.AddSeconds(3601));
-        Check(recorder.IsRecording && recorder.IsPaused, "even an hour-long pause keeps the session open until the distance resets");
+        Check(recorder.IsRecording && recorder.IsPaused, "an hour-long pause within the same local day keeps the session open until the distance resets");
         await recorder.AddAsync(Sample(cadence: 0, power: 200, distance: 0), Start.AddSeconds(3602));
         Check(!recorder.IsRecording, "a distance reset while paused completes the old training without starting an idle one");
         string firstExport = Directory.GetFiles(directory.Path, "*.tcx").Single();
@@ -169,7 +177,7 @@ public static class RecorderTests
             "a gap at the pause deadline still resumes the same session");
         await recorder.AddAsync(Sample(distance: 2000), Start.AddSeconds(2416));
         Equal(1, Directory.GetFiles(directory.Path, "*.jsonl").Length,
-            "resuming after more than 15 minutes keeps the training when its distance counter did not reset");
+            "resuming after more than 15 minutes within the same local day keeps the training when its distance counter did not reset");
         Equal(0, Directory.GetFiles(directory.Path, "*.tcx").Length, "a long pause alone never completes the training");
         Check(ReadJournal(directory.Path)[^1].StartsNewTrack, "a long connection gap resumes in a new track of the same activity");
         await recorder.AddAsync(Sample(distance: 5), Start.AddSeconds(2417));
@@ -180,6 +188,268 @@ public static class RecorderTests
         Equal(0d, ReadJournal(directory.Path, newest: true).Single().DistanceMeters,
             "the reset establishes the new training's distance baseline");
     }
+
+    private static async Task TestIndependentDaysWithContinuingDistanceAsync()
+    {
+        foreach (var idleTicks in new[] { false, true })
+        {
+            using TemporaryDirectory directory = new();
+            await using TrainingRecorder recorder = new(SessionConfig(directory.Path));
+            DateTimeOffset[] starts = [At("2026-11-22T14:07:46Z"), At("2026-11-29T16:09:20Z"), At("2026-11-30T19:50:00Z")];
+            double[] firstDistances = [5000, 5100, 5120];
+            double[] lastDistances = [5100, 5120, 5220];
+            var completed = new Dictionary<string, byte[]>();
+            for (var index = 0; index < starts.Length; index++)
+            {
+                if (idleTicks && index > 0)
+                {
+                    await recorder.AddAsync(Sample(cadence: 0, distance: firstDistances[index]), starts[index].AddSeconds(-1));
+                    Check(!recorder.IsRecording, "an idle sample on the next local day finalizes the previous workout before new cadence");
+                }
+                var first = index == 1
+                    ? new DeviceSample(20, 40, null, 1, firstDistances[index], TimeSpan.Zero)
+                    : Sample(distance: firstDistances[index]);
+                var last = first with { DistanceMeters = lastDistances[index] };
+                await recorder.AddAsync(first, starts[index]);
+                await recorder.AddAsync(last, starts[index].AddSeconds(10));
+                if (idleTicks)
+                {
+                    await recorder.AddAsync(Sample(cadence: 0, distance: lastDistances[index]), starts[index].AddSeconds(11));
+                    await recorder.FinishIfIdleAsync(starts[index].AddSeconds(25));
+                    Check(recorder.IsRecording && recorder.IsPaused, "the fifteen-second cadence pause still keeps a same-day workout open");
+                }
+                Equal(index + 1, Directory.GetFiles(directory.Path, "*.jsonl").Length,
+                    "each resumed local day receives an independent journal despite a continuing device counter");
+                foreach (var path in Directory.GetFiles(directory.Path, "*.tcx"))
+                    completed.TryAdd(path, await File.ReadAllBytesAsync(path));
+            }
+            await recorder.FinishAsync();
+            var exports = AssertSessionExports(directory.Path, starts, [100, 20, 100]);
+            foreach (var pair in completed)
+                await AssertBytesUnchangedAsync(pair.Key, pair.Value, "later sessions never overwrite a previous day's export");
+            var shortRide = XDocument.Load(exports[1]);
+            Check(!shortRide.Descendants(Tcx + "HeartRateBpm").Any(), "low-power cadence without heart rate remains a separate recorded ride");
+            foreach (var path in Directory.GetFiles(directory.Path, "*.jsonl"))
+            {
+                var samples = ReadJournalFile(path);
+                Equal(2, samples.Length, "new-day journals contain only their own active samples");
+                Equal(0d, samples[0].DistanceMeters, "new-day sessions establish a fresh relative distance baseline");
+                Check(!samples[0].StartsNewTrack, "a new workout starts a new activity rather than a resumed track of the old one");
+            }
+        }
+    }
+
+    private static async Task TestBerlinDayBoundaryAsync()
+    {
+        using TemporaryDirectory directory = new();
+        await using TrainingRecorder recorder = new(SessionConfig(directory.Path));
+        var first = At("2026-11-29T22:59:40Z");
+        var second = At("2026-11-29T23:00:10Z");
+        await recorder.AddAsync(Sample(distance: 1000), first);
+        await recorder.AddAsync(Sample(distance: 1100), first.AddSeconds(10));
+        await recorder.AddAsync(Sample(cadence: 0, distance: 1100), first.AddSeconds(11));
+        await recorder.FinishIfIdleAsync(second);
+        Check(!recorder.IsRecording, "a pause across Berlin midnight finalizes the workout even while the UTC date is unchanged");
+        await recorder.AddAsync(Sample(distance: 1110), second);
+        await recorder.AddAsync(Sample(distance: 1120), second.AddSeconds(1));
+        await recorder.FinishAsync();
+        var exports = AssertSessionExports(directory.Path, [first, second], [100, 10]);
+        var berlin = TimeZoneInfo.FindSystemTimeZoneById("Europe/Berlin");
+        Equal(first.UtcDateTime.Date, second.UtcDateTime.Date, "the fixture intentionally stays on the same UTC date");
+        Check(TimeZoneInfo.ConvertTime(first, berlin).Date != TimeZoneInfo.ConvertTime(second, berlin).Date,
+            "the two workouts belong to different Berlin calendar days");
+        Equal(2, exports.Length, "local-day session separation cannot be replaced with a UTC-date check");
+    }
+
+    private static async Task TestContinuousMidnightRideAsync()
+    {
+        using TemporaryDirectory directory = new();
+        await using TrainingRecorder recorder = new(SessionConfig(directory.Path));
+        var first = At("2026-11-29T22:59:58Z");
+        for (var index = 0; index < 4; index++)
+            await recorder.AddAsync(Sample(distance: 1000 + index * 10), first.AddSeconds(index));
+        Equal(1, Directory.GetFiles(directory.Path, "*.jsonl").Length,
+            "continuous cadence across local midnight stays in one workout");
+        Equal(0, Directory.GetFiles(directory.Path, "*.tcx").Length, "calendar midnight alone must not export an ongoing ride");
+        var path = (await recorder.FinishAsync())!;
+        var xml = XDocument.Load(path);
+        Equal(4, xml.Descendants(Tcx + "Trackpoint").Count(), "all continuous midnight samples remain in the activity");
+        Equal(3d, double.Parse(xml.Descendants(Tcx + "TotalTimeSeconds").Single().Value, CultureInfo.InvariantCulture),
+            "crossing midnight does not remove a continuously measured interval");
+        Equal(1, xml.Descendants(Tcx + "Track").Count(), "continuous midnight cadence does not invent a pause track");
+    }
+
+    private static async Task TestUtcMidnightWithinSameBerlinDayAsync()
+    {
+        using TemporaryDirectory directory = new();
+        await using TrainingRecorder recorder = new(SessionConfig(directory.Path));
+        var first = At("2026-11-30T23:59:40Z");
+        await recorder.AddAsync(Sample(distance: 1000), first);
+        await recorder.AddAsync(Sample(distance: 1100), first.AddSeconds(10));
+        await recorder.AddAsync(Sample(cadence: 0, distance: 1100), first.AddSeconds(11));
+        await recorder.FinishIfIdleAsync(first.AddSeconds(25));
+        await recorder.AddAsync(Sample(distance: 1110), first.AddSeconds(30));
+        await recorder.AddAsync(Sample(distance: 1120), first.AddSeconds(31));
+        Equal(1, Directory.GetFiles(directory.Path, "*.jsonl").Length,
+            "a paused ride crossing UTC midnight still resumes the same Berlin day");
+        var path = (await recorder.FinishAsync())!;
+        var xml = XDocument.Load(path);
+        Equal(2, xml.Descendants(Tcx + "Track").Count(), "the same-day pause creates a track boundary without a separate activity");
+        Equal(11d, double.Parse(xml.Descendants(Tcx + "TotalTimeSeconds").Single().Value, CultureInfo.InvariantCulture),
+            "UTC midnight and the paused gap do not add unmeasured training time");
+    }
+
+    private static async Task TestRestartPreservesCompletedSessionAsync()
+    {
+        using TemporaryDirectory directory = new();
+        var first = At("2026-11-22T14:07:46Z");
+        var next = At("2026-11-30T19:50:00Z");
+        string firstExport;
+        await using (TrainingRecorder recorder = new(SessionConfig(directory.Path)))
+        {
+            await recorder.AddAsync(Sample(distance: 5000), first);
+            await recorder.AddAsync(Sample(distance: 5100), first.AddSeconds(10));
+            firstExport = (await recorder.FinishAsync())!;
+        }
+        var original = Directory.GetFiles(directory.Path).ToDictionary(path => path, File.ReadAllBytes);
+        await using (TrainingRecorder restarted = new(SessionConfig(directory.Path)))
+        {
+            await restarted.RecoverAsync();
+            Check(!restarted.IsRecording, "startup recovery exports history without reopening its old active session");
+            await restarted.AddAsync(Sample(distance: 5100), next);
+            await restarted.AddAsync(Sample(distance: 5150), next.AddSeconds(10));
+            await restarted.FinishAsync();
+            AssertSessionExports(directory.Path, [first, next], [100, 50]);
+            foreach (var pair in original)
+                await AssertBytesUnchangedAsync(pair.Key, pair.Value, "a restarted logger preserves the prior raw journal and completed TCX byte-for-byte");
+            await restarted.RecoverAsync();
+            Equal(2, Directory.GetFiles(directory.Path, "*.tcx").Length, "repeated recovery after restart creates no duplicate exports");
+            Check(File.Exists(firstExport), "a later workout never reuses or removes the earlier TCX filename");
+        }
+    }
+
+    private static async Task TestMixedJournalRecoveryPreservesOriginalsAsync()
+    {
+        foreach (var existingFirstChild in new[] { false, true })
+        {
+            using TemporaryDirectory directory = new();
+            var starts = new[] { At("2026-11-22T14:07:46Z"), At("2026-11-29T16:09:20Z"), At("2026-11-30T19:50:00Z") };
+            TrainingSample[] samples =
+            [
+                new(starts[0], 150, 90, 140, 7, 0), new(starts[0].AddSeconds(10), 150, 90, 140, 7, 100),
+                new(starts[1], 20, 40, null, 1, 100, true), new(starts[1].AddSeconds(10), 20, 40, null, 1, 120),
+                new(starts[2], 180, 95, 145, 8, 120, true), new(starts[2].AddSeconds(10), 180, 95, 145, 8, 220)
+            ];
+            var source = System.IO.Path.Combine(directory.Path, "training-mixed.jsonl");
+            await File.WriteAllTextAsync(source, string.Join('\n', samples.Select(sample => JsonSerializer.Serialize(sample))) + "\n{\"Timestamp\":");
+            var raw = await File.ReadAllBytesAsync(source);
+            var firstChild = System.IO.Path.Combine(directory.Path, "training-mixed-session-001.tcx");
+            byte[]? firstChildBytes = null;
+            if (existingFirstChild)
+            {
+                await TcxWriter.WriteAsync(firstChild, samples.Take(2).ToArray());
+                var xml = XDocument.Load(firstChild);
+                xml.Root!.AddFirst(new XComment("Preserve this existing original export."));
+                await using (var stream = File.Create(firstChild)) await xml.SaveAsync(stream, SaveOptions.None, CancellationToken.None);
+                firstChildBytes = await File.ReadAllBytesAsync(firstChild);
+            }
+            await using TrainingRecorder recovered = new(SessionConfig(directory.Path));
+            await recovered.RecoverAsync();
+            AssertSessionExports(directory.Path, starts, [100, 20, 100]);
+            Check(!File.Exists(System.IO.Path.ChangeExtension(source, ".tcx")), "mixed recovery must not generate a merged normal-name TCX");
+            await AssertBytesUnchangedAsync(source, raw, "mixed recovery preserves every original byte, including a truncated final line");
+            if (firstChildBytes is not null)
+                await AssertBytesUnchangedAsync(firstChild, firstChildBytes, "recovery must not silently overwrite an existing child export");
+            var exported = Directory.GetFiles(directory.Path, "*.tcx").ToDictionary(path => path, File.ReadAllBytes);
+            Check(exported.Keys.All(path => System.IO.Path.GetFileName(path).StartsWith("training-mixed-session-", StringComparison.Ordinal)),
+                "recovered sessions receive stable names distinct from the original mixed journal");
+            await recovered.RecoverAsync();
+            Equal(exported.Count, Directory.GetFiles(directory.Path, "*.tcx").Length, "repeating mixed recovery does not create duplicate activities");
+            foreach (var pair in exported)
+                await AssertBytesUnchangedAsync(pair.Key, pair.Value, "idempotent recovery preserves existing child exports byte-for-byte");
+            await AssertBytesUnchangedAsync(source, raw, "repeated recovery never rewrites or truncates the original raw data");
+        }
+    }
+
+    private static async Task TestRecoveryPreservesShortJournalAsync()
+    {
+        using TemporaryDirectory directory = new();
+        var config = SessionConfig(directory.Path);
+        config.MinimumTrainingSeconds = 30;
+        var source = System.IO.Path.Combine(directory.Path, "training-short-original.jsonl");
+        await File.WriteAllTextAsync(source, JsonSerializer.Serialize(JournalSample(0)) + "\n" + JsonSerializer.Serialize(JournalSample(1)) + "\n");
+        var original = await File.ReadAllBytesAsync(source);
+        await using TrainingRecorder recorder = new(config);
+        await recorder.RecoverAsync();
+        await recorder.RecoverAsync();
+        Check(File.Exists(source), "recovering a short original journal retains its original path");
+        await AssertBytesUnchangedAsync(source, original, "recovering a short original journal never renames, overwrites or discards its raw samples");
+        Equal(0, Directory.GetFiles(directory.Path, "*.tcx").Length, "insufficient measured duration remains unexported without inventing time");
+        Equal(1, Directory.GetFiles(directory.Path).Length, "repeated short recovery does not create replacement discarded files");
+    }
+
+    private static async Task TestShortJournalArchiveCollisionPreservesBothAsync()
+    {
+        using TemporaryDirectory directory = new();
+        var config = SessionConfig(directory.Path);
+        config.MinimumTrainingSeconds = 30;
+        await using TrainingRecorder recorder = new(config);
+        await recorder.AddAsync(Sample(), Start);
+        await recorder.AddAsync(Sample(distance: 10), Start.AddSeconds(1));
+        var source = Directory.GetFiles(directory.Path, "*.jsonl").Single();
+        byte[] raw;
+        await using (var stream = new FileStream(source, FileMode.Open, FileAccess.Read, FileShare.ReadWrite))
+        {
+            using var copy = new MemoryStream();
+            await stream.CopyToAsync(copy);
+            raw = copy.ToArray();
+        }
+        var previousArchive = source + ".discarded";
+        byte[] previous = [0x01, 0x02, 0x03];
+        await File.WriteAllBytesAsync(previousArchive, previous);
+        Equal<string?>(null, await recorder.FinishAsync(), "a short session still does not become an export candidate");
+        var archives = Directory.GetFiles(directory.Path, "*.jsonl.discarded");
+        Equal(2, archives.Length, "an archive collision preserves both originals under distinct names");
+        await AssertBytesUnchangedAsync(previousArchive, previous, "finishing a short session must not overwrite an existing archive");
+        await AssertBytesUnchangedAsync(archives.Single(path => path != previousArchive), raw,
+            "the new short session retains all of its original journal bytes in a separate archive");
+    }
+
+    private static async Task AssertBytesUnchangedAsync(string path, byte[] expected, string message)
+    {
+        var actual = await File.ReadAllBytesAsync(path);
+        Check(expected.SequenceEqual(actual), message);
+    }
+
+    private static LoggerConfig SessionConfig(string output) => new()
+    {
+        OutputDirectory = output, MinimumTrainingSeconds = 0, IdleSeconds = 0, RecordingTimeZone = "Europe/Berlin"
+    };
+
+    private static DateTimeOffset At(string text) => DateTimeOffset.Parse(text, CultureInfo.InvariantCulture);
+
+    private static string[] AssertSessionExports(string directory, IReadOnlyList<DateTimeOffset> starts, IReadOnlyList<double> distances)
+    {
+        var paths = Directory.GetFiles(directory, "*.tcx")
+            .OrderBy(path => At(XDocument.Load(path).Descendants(Tcx + "Activity").Single().Element(Tcx + "Id")!.Value)).ToArray();
+        Equal(starts.Count, paths.Length, "each independent training session has exactly one TCX file");
+        for (var index = 0; index < paths.Length; index++)
+        {
+            var xml = XDocument.Load(paths[index]);
+            var activity = xml.Descendants(Tcx + "Activity").Single();
+            var lap = activity.Elements(Tcx + "Lap").Single();
+            var points = lap.Descendants(Tcx + "Trackpoint").ToArray();
+            Equal(starts[index], At(activity.Element(Tcx + "Id")!.Value), "the activity ID belongs to this session's own first sample");
+            Equal(2, points.Length, "a separated activity contains only its original session's points");
+            Equal(starts[index], At(points[0].Element(Tcx + "Time")!.Value), "the first sample timestamp is retained exactly");
+            Equal(0d, double.Parse(points[0].Element(Tcx + "DistanceMeters")!.Value, CultureInfo.InvariantCulture), "the exported session starts at zero relative distance");
+            Equal(distances[index], double.Parse(lap.Element(Tcx + "DistanceMeters")!.Value, CultureInfo.InvariantCulture), "each lap has only its own measured distance");
+        }
+        return paths;
+    }
+
+    private static TrainingSample[] ReadJournalFile(string path) => File.ReadAllLines(path)
+        .Where(line => !string.IsNullOrWhiteSpace(line)).Select(line => JsonSerializer.Deserialize<TrainingSample>(line)!).ToArray();
 
     private static async Task TestMinimumDurationAsync()
     {

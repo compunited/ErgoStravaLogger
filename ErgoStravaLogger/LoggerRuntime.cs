@@ -49,7 +49,8 @@ public sealed class LoggerRuntime
     public object RecordingStatus()
     {
         lock (stateLock) return new { enabled = config.RecordingEnabled, active = recording, paused = recordingPaused,
-            sessionOpen = recordingSessionOpen, pauseSeconds = config.PauseSeconds, idleSeconds = config.IdleSeconds };
+            sessionOpen = recordingSessionOpen, pauseSeconds = config.PauseSeconds, idleSeconds = config.IdleSeconds,
+            timeZone = config.RecordingTimeZone };
     }
     public object? SampleStatus()
     {
@@ -85,7 +86,7 @@ public sealed class LoggerRuntime
         try { activeDevice = device; activeRecorder = recorder; }
         finally { deviceGate.Release(); }
         await ZwiftBridge.InitializeAsync(ct);
-        Console.WriteLine($"Daum Premium 8i: {config.ErgoIp}:{config.ErgoPort}. Pause nach {config.PauseSeconds}s; neues Training bei zurückgesetzter Distanz.");
+        Console.WriteLine($"Daum Premium 8i: {config.ErgoIp}:{config.ErgoPort}. Pause nach {config.PauseSeconds}s; neues Training bei Distanzreset oder neuem Trainingstag nach Pause ({config.RecordingTimeZone}).");
         using var uploadsCancellation = CancellationTokenSource.CreateLinkedTokenSource(ct);
         var uploader = UploadLoopAsync(uploadsCancellation.Token);
         try

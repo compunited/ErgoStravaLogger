@@ -2,11 +2,12 @@ using System.Text.Json;
 
 namespace ErgoStravaLogger;
 
-/// <summary>Starts on pedalling, pauses on zero cadence and splits sessions when the cockpit distance resets.</summary>
+/// <summary>Starts on pedalling and separates distance resets or paused rides on a new local training date.</summary>
 public sealed class TrainingRecorder(LoggerConfig config) : IAsyncDisposable
 {
     private readonly List<TrainingSample> samples = [];
     private readonly List<TrainingSample> pendingIdle = [];
+    private readonly TrainingSessionPolicy policy = new(config.RecordingTimeZone, config.PauseSeconds);
     private StreamWriter? journal;
     private string? journalPath;
     private DateTimeOffset lastActive;
@@ -81,7 +82,12 @@ public sealed class TrainingRecorder(LoggerConfig config) : IAsyncDisposable
     {
         if (!IsRecording) return;
         var idleSeconds = (now - lastActive).TotalSeconds;
-        if (config.IdleSeconds > 0 && idleSeconds >= config.IdleSeconds) await FinishAsync();
+        if (policy.EndsSession(lastActive, now))
+        {
+            Console.WriteLine("Neuer Trainingstag nach einer Pause: bisheriges Training wird abgeschlossen.");
+            await FinishAsync();
+        }
+        else if (config.IdleSeconds > 0 && idleSeconds >= config.IdleSeconds) await FinishAsync();
         else if (idleSeconds >= config.PauseSeconds && !IsPaused)
         {
             pendingIdle.Clear();
@@ -103,6 +109,10 @@ public sealed class TrainingRecorder(LoggerConfig config) : IAsyncDisposable
         samples.Clear();
         var path = journalPath!;
         journalPath = null;
+        lastActive = default;
+        lastActiveIndex = -1;
+        previousDeviceDistance = 0;
+        sessionDistance = 0;
         return await ExportAsync(path, finished);
     }
 
@@ -129,23 +139,53 @@ public sealed class TrainingRecorder(LoggerConfig config) : IAsyncDisposable
                 }
             }
             var lastPedalling = recovered.FindLastIndex(sample => sample.CadenceRpm > 0);
-            if (lastPedalling >= 0) recovered.RemoveRange(lastPedalling + 1, recovered.Count - lastPedalling - 1);
+            if (lastPedalling < 0) recovered.Clear();
+            else recovered.RemoveRange(lastPedalling + 1, recovered.Count - lastPedalling - 1);
             Console.WriteLine($"Wiederherstellung: {Path.GetFileName(path)}");
-            await ExportAsync(path, recovered);
+            var sessions = policy.Split(recovered);
+            if (sessions.Count <= 1)
+                await ExportAsync(path, sessions.Count == 0 ? [] : sessions[0], preserveSource: true);
+            else
+            {
+                for (var index = 0; index < sessions.Count; index++)
+                {
+                    var target = Path.Combine(Path.GetDirectoryName(path)!,
+                        $"{Path.GetFileNameWithoutExtension(path)}-session-{index + 1:D3}.tcx");
+                    await ExportAsync(path, sessions[index], target, preserveSource: true);
+                }
+            }
         }
     }
 
-    private async Task<string?> ExportAsync(string source, IReadOnlyList<TrainingSample> recorded)
+    private async Task<string?> ExportAsync(string source, IReadOnlyList<TrainingSample> recorded,
+        string? target = null, bool preserveSource = false)
     {
+        target ??= Path.ChangeExtension(source, ".tcx");
+        // Recovery is repeatable and must never replace a previously exported activity.
+        if (File.Exists(target)) return target;
         if (recorded.Count < 2 || TcxWriter.RecordedSeconds(recorded) < config.MinimumTrainingSeconds)
         {
-            File.Move(source, source + ".discarded", overwrite: true);
+            if (!preserveSource)
+            {
+                var discarded = source + ".discarded";
+                if (File.Exists(discarded))
+                    discarded = Path.Combine(Path.GetDirectoryName(source)!,
+                        $"{Path.GetFileNameWithoutExtension(source)}-{Guid.NewGuid():N}.jsonl.discarded");
+                File.Move(source, discarded);
+            }
             Console.WriteLine("Kurze Aufzeichnung gespeichert; Mindestdauer für TCX nicht erreicht.");
             return null;
         }
-        var target = Path.ChangeExtension(source, ".tcx");
-        await TcxWriter.WriteAsync(target + ".tmp", recorded);
-        File.Move(target + ".tmp", target, overwrite: true);
+        var temporary = target + "." + Guid.NewGuid().ToString("N") + ".tmp";
+        try
+        {
+            await TcxWriter.WriteAsync(temporary, recorded, sessionPolicy: policy);
+            File.Move(temporary, target);
+        }
+        finally
+        {
+            if (File.Exists(temporary)) File.Delete(temporary);
+        }
         Console.WriteLine($"Training gespeichert: {target} ({recorded.Count} Messpunkte)");
         return target;
     }

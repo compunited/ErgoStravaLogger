@@ -80,7 +80,7 @@
             <p class="form-note">Weiterleitungsadresse:<br><span class="mono" id="callbackUrl">—</span></p>
           </details>
         </section>
-        <section class="card pad how" aria-labelledby="howTitle"><h2 id="howTitle">Einfach trainieren</h2><p>Wähle dein Training wie gewohnt am Daum-Cockpit. Sobald du trittst, beginnt der Logger mit der Aufzeichnung.</p><p id="recordingHelp">Nach 15 Sekunden ohne Treten pausiert die Aufzeichnung. Beim Weiterfahren bleibt es dasselbe Training. Setzt du den Distanzzähler am Cockpit zurück, wird es abgeschlossen; beim nächsten Treten beginnt ein neues Training.</p><p>Mit verbundenem Strava-Konto werden abgeschlossene Trainings automatisch hochgeladen.</p></section>
+        <section class="card pad how" aria-labelledby="howTitle"><h2 id="howTitle">Einfach trainieren</h2><p>Wähle dein Training wie gewohnt am Daum-Cockpit. Sobald du trittst, beginnt der Logger mit der Aufzeichnung.</p><p id="recordingHelp">Nach 15 Sekunden ohne Treten pausiert die Aufzeichnung. Am selben Tag setzt Weiterfahren dasselbe Training fort. Nach einer Pause an einem neuen Kalendertag oder beim Distanz-Reset wird es abgeschlossen; beim nächsten Treten beginnt ein neues Training. Eine durchgehende Fahrt über Mitternacht bleibt zusammen. Trainingszeitzone: Europe/Berlin.</p><p>Mit verbundenem Strava-Konto werden abgeschlossene Trainings automatisch hochgeladen.</p></section>
       </aside>
     </div>
     <footer class="footer"><span>Daum Premium 8i · Aufzeichnung über dein lokales Netzwerk</span><span id="pollStatus">Status wird geladen …</span></footer>
@@ -216,7 +216,8 @@
       if(validNumber(recording.pauseSeconds)&&validNumber(recording.idleSeconds)){
         const pauseTime=numeric(recording.pauseSeconds)+' Sekunden';
         const extraLimit=recording.idleSeconds>0?' Zusätzlich wird das Training nach '+(recording.idleSeconds%60===0?numeric(recording.idleSeconds/60)+' Minuten':numeric(recording.idleSeconds)+' Sekunden')+' ohne Treten abgeschlossen.':'';
-        el('recordingHelp').textContent='Nach '+pauseTime+' ohne Treten pausiert die Aufzeichnung. Beim Weiterfahren bleibt es dasselbe Training. Setzt du den Distanzzähler am Cockpit zurück, wird es abgeschlossen; beim nächsten Treten beginnt ein neues Training.'+extraLimit;
+        const trainingZone=typeof recording.timeZone==='string'?recording.timeZone:'Europe/Berlin';
+        el('recordingHelp').textContent='Nach '+pauseTime+' ohne Treten pausiert die Aufzeichnung. Am selben Tag setzt Weiterfahren dasselbe Training fort. Nach einer Pause an einem neuen Kalendertag oder beim Distanz-Reset wird es abgeschlossen; beim nächsten Treten beginnt ein neues Training. Eine durchgehende Fahrt über Mitternacht bleibt zusammen. Trainingszeitzone: '+trainingZone+'.'+extraLimit;
       }
       el('retryButton').disabled=!strava.authorized;
       renderRecordings(status.recordings);el('pollStatus').textContent='Status aktualisiert '+timeFormat.format(new Date());

@@ -12,7 +12,8 @@ public static class TcxWriter
     private static readonly XNamespace Activity = "http://www.garmin.com/xmlschemas/ActivityExtension/v2";
     private static readonly XNamespace Xsi = "http://www.w3.org/2001/XMLSchema-instance";
 
-    public static async Task WriteAsync(string path, IReadOnlyList<TrainingSample> samples, CancellationToken ct = default)
+    public static async Task WriteAsync(string path, IReadOnlyList<TrainingSample> samples, CancellationToken ct = default,
+        TrainingSessionPolicy? sessionPolicy = null)
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(path);
         ArgumentNullException.ThrowIfNull(samples);
@@ -30,6 +31,11 @@ public static class TcxWriter
             if (i > 0 && (sample.Timestamp < samples[i - 1].Timestamp || sample.DistanceMeters < samples[i - 1].DistanceMeters))
                 throw new ArgumentException("Training samples must have increasing timestamps and cumulative session distance.", nameof(samples));
         }
+
+        // A resumed track excludes a pause from duration, but cannot make separate training days one activity.
+        // Validate before creating directories or replacing an existing export.
+        if ((sessionPolicy ?? new TrainingSessionPolicy()).Split(samples).Count > 1)
+            throw new ArgumentException("Training samples span separate sessions and must be exported as separate activities.", nameof(samples));
 
         var first = samples[0];
         var totalSeconds = RecordedSeconds(samples);
